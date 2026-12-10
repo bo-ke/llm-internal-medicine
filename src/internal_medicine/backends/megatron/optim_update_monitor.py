@@ -75,9 +75,13 @@ METRIC_PREFIX = "optim"
 
 _CHUNK = 1 << 20
 
-# ‖U‖²/‖U_raw‖² 的下限（相对范数 1e-7）。低于它，去偏后的更新能量已经在 bf16 舍入噪声里，
-# 径向对齐没有定义 —— 见 ``_radial_cos``。
-_RADIAL_COS_MIN_REL_ENERGY = 1e-14
+# 去偏后 ‖U‖²/‖U_raw‖² 的下限（高于 fp32 范数平方的舍入精度，避免 ss_u - ss_q 退成数值噪声）。
+_RADIAL_COS_MIN_REL_ENERGY = 1e-6
+
+# bf16 舍入给径向余弦分子带来的有限样本随机残差标准差约为 sqrt(ss_q / (N * uu))。
+# 要求 N * uu / ss_q > 25（噪声标准差 < 0.2），在 cosine 末段保护小张量（如 16 元
+# softmax_offset、1024 元 layernorm）不因个别元素跨过 bf16 网格而炸出 [-1, 1] 并污染全局均值。
+_RADIAL_COS_MIN_SNR_SQ = 25.0
 
 
 def _param_is_not_shared(param) -> bool:
@@ -123,12 +127,10 @@ def _pair_sums(main: torch.Tensor, model: torch.Tensor) -> tuple[torch.Tensor, t
 def _pair_sums_cross(
     main: torch.Tensor, model: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor, torch.Tensor]:
-    """``_pair_sums`` plus ``(sum(main*model), sum(model**2))`` for the radial-alignment metric.
+    """``_pair_sums`` plus ``(sum(model*(main-model)), sum(model**2))`` for the radial-alignment metric.
 
-    Those two make ``<W_old, U>`` computable without keeping a copy of ``theta_old``:
-    ``<b, a-b> = <a,b> - ||b||^2``. Both terms are O(``||W||^2``) while their difference is
-    O(``lr ||W||^2``), so the cancellation costs ~1e-4 relative in fp32 accumulation — still
-    two orders below the bf16 rounding term the debias removes.
+    Computing ``<b, a - b>`` directly in fp32 avoids catastrophic cancellation from subtracting
+    two ``O(||W||^2)`` sums (``<a, b> - ||b||^2``) when the step ``a - b`` is ``O(lr ||W||)``.
     """
     return _pair_sums_impl(main, model, want_cross=True)
 
@@ -137,44 +139,54 @@ def _pair_sums_impl(main, model, want_cross):
     flat_main = main.reshape(-1)
     flat_model = model.reshape(-1)
     n = flat_main.numel()
-    ss_u = torch.zeros((), dtype=torch.float32, device=flat_main.device)
-    ss_q = torch.zeros((), dtype=torch.float32, device=flat_main.device)
-    cs = torch.zeros((), dtype=torch.float32, device=flat_main.device) if want_cross else None
-    ss_b = torch.zeros((), dtype=torch.float32, device=flat_main.device) if want_cross else None
+    ss_u = torch.zeros((), dtype=torch.float64, device=flat_main.device)
+    ss_q = torch.zeros((), dtype=torch.float64, device=flat_main.device)
+    bu = torch.zeros((), dtype=torch.float64, device=flat_main.device) if want_cross else None
+    ss_b = torch.zeros((), dtype=torch.float64, device=flat_main.device) if want_cross else None
     for start in range(0, n, _CHUNK):
         a = flat_main[start : start + _CHUNK]
         b = flat_model[start : start + _CHUNK]
-        ss_u += torch.linalg.vector_norm(a - b, dtype=torch.float32).square()
-        ss_q += torch.linalg.vector_norm(a - a.to(model.dtype).to(a.dtype), dtype=torch.float32).square()
         if want_cross:
+            af = a.to(torch.float32)
             bf = b.to(torch.float32)
-            cs += torch.dot(a, bf)
-            ss_b += torch.linalg.vector_norm(bf, dtype=torch.float32).square()
+            diff = af - bf
+            ss_u += torch.linalg.vector_norm(diff, dtype=torch.float32).square().to(torch.float64)
+            bu += torch.dot(bf, diff).to(torch.float64)
+            ss_b += torch.linalg.vector_norm(bf, dtype=torch.float32).square().to(torch.float64)
+        else:
+            ss_u += torch.linalg.vector_norm(a - b, dtype=torch.float32).square().to(torch.float64)
+        ss_q += torch.linalg.vector_norm(a - a.to(model.dtype).to(a.dtype), dtype=torch.float32).square().to(
+            torch.float64
+        )
     ss_p = torch.linalg.vector_norm(flat_main, dtype=torch.float32).square()
     if want_cross:
-        return ss_u, ss_p, ss_q, n, cs, ss_b
+        return ss_u, ss_p, ss_q, n, bu, ss_b
     return ss_u, ss_p, ss_q, n
 
 
-def _radial_cos(ss_u, ss_q, cs, ss_b, debias: bool) -> torch.Tensor:
+def _radial_cos(ss_u, ss_q, bu, ss_b, debias: bool, numel: int = 1) -> torch.Tensor:
     """``<W_old, U> / (||W_old|| ||U||) = cos(U, W_old)`` as a 0-dim GPU tensor.
 
-    ``W_old`` is the bf16 model param ``b`` and ``U = a - b``, so the numerator is
-    ``cs - ss_b``. Rounding ``b`` injects ``ss_q`` of noise energy into ``U``; it cancels
-    from the numerator on average and must be added back, exactly like the ``update_rms``
-    debias. The denominator uses the same debiased ``||U||`` so numerator and denominator
-    describe the same vector. No sign flip: this is the applied delta, so positive is
-    radius growth.
+    ``W_old`` is the bf16 model param ``b``, ``U = a - b``, and ``bu = <b, a - b>`` is
+    accumulated directly in fp32 to avoid catastrophic cancellation of two ``O(||W||^2)``
+    sums. Rounding ``b`` injects ``ss_q`` of noise energy into ``U``; it cancels from the
+    numerator on average and must be added back, exactly like the ``update_rms`` debias.
+    The denominator uses the same debiased ``||U||`` so numerator and denominator describe
+    the same vector. No sign flip: this is the applied delta, so positive is radius growth.
     """
-    num = cs - ss_b
-    if debias:
-        num = num + ss_q
+    num = bu + ss_q if debias else bu
     uu = ss_u - ss_q if debias else ss_u
     den = ss_b.clamp(min=0.0).sqrt() * uu.clamp(min=0.0).sqrt()
-    # 去偏后的 ‖U‖² 落到 bf16 舍入能量以下（skip 步、lr=0 的 warmup 首步、或 U 本身就是纯
-    # 舍入）时方向没有定义，分母会退到地板把噪声放大成 1e23。这类步报 0。
-    defined = uu > ss_u * _RADIAL_COS_MIN_REL_ENERGY
-    return torch.where(defined, num / den.clamp_min(1e-30), torch.zeros_like(num))
+    # 去偏后的 ‖U‖² 落到 bf16 舍入噪声地板以下（skip 步、lr=0 的 warmup 首步、cosine 末段的
+    # 小张量如 softmax_offset/layernorm、或零初始化参数）时方向没有定义；同时按元素数 N 门控
+    # 有限样本舍入方差（噪声标准差 ~ sqrt(ss_q / (N * uu))），否则个别小张量会炸出 [-1, 1]
+    # 并污染全局均值。这类步报 0，并把有效余弦硬截断到数学定义域 [-1, 1]。
+    defined = (uu > ss_u * _RADIAL_COS_MIN_REL_ENERGY) & (den > 0.0)
+    if debias:
+        defined = defined & (uu > ss_q * (_RADIAL_COS_MIN_SNR_SQ / max(numel, 1)))
+    raw = num / den.clamp_min(1e-30)
+    defined = defined & torch.isfinite(raw)
+    return torch.where(defined, raw.clamp(-1.0, 1.0), torch.zeros_like(num))
 
 
 class OptimUpdateMonitor:
@@ -392,7 +404,7 @@ class OptimUpdateMonitor:
                 else:
                     self._pending_expert.append(sums[:4])
             if want_cos:
-                c = _radial_cos(sums[0], sums[2], sums[4], sums[5], self.debias_low_precision)
+                c = _radial_cos(sums[0], sums[2], sums[4], sums[5], self.debias_low_precision, sums[3])
                 if keep_pooled:
                     if getattr(owner, "allreduce", True):
                         self._pending_dense_cos.append((c, 1.0))

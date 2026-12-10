@@ -1240,6 +1240,135 @@ class MegatronOptimUpdateMonitorTest(unittest.TestCase):
         self.assertAlmostEqual(got["optim/radial_cos/w.tangential"], 0.0, places=2)
         self.assertAlmostEqual(got["optim/radial_cos"], 0.5, places=2)
 
+    def test_radial_cos_small_tensors_near_bf16_floor_stay_in_bounds(self):
+        """Regression for step-3000 late cosine decay blow-up on small tensors.
+
+        On 16-elem ``softmax_offset`` or 1024-elem ``layernorm`` tensors with tiny updates,
+        realized ``ss_u - ss_q`` can fluctuate to a tiny positive value while the finite-N
+        bf16 rounding residual in the numerator does not cancel, previously blowing up
+        ``radial_cos`` to ±300. Every read must stay finite in [-1, 1], and noise-dominated
+        steps must gate to 0.
+        """
+        for n, scale, lrs in (
+            (16, 1.0, (1e-5, 1e-4, 5e-4, 1e-3)),
+            (1024, 1.0, (1e-6, 1e-5, 1e-4, 5e-4)),
+        ):
+            for lr in lrs:
+                for seed in range(50):
+                    g = torch.Generator().manual_seed(seed)
+                    theta = torch.randn(n, generator=g) * scale if n == 16 else 1.0 + torch.randn(n, generator=g) * 0.1
+                    delta = torch.randn(n, generator=g) * (lr * scale)
+                    main = theta.float() + delta.float()
+                    model = theta.float().to(torch.bfloat16)
+                    ss_u, _ss_p, ss_q, numel, bu, ss_b = optim_update_module._pair_sums_cross(main, model)
+                    c = float(optim_update_module._radial_cos(ss_u, ss_q, bu, ss_b, debias=True, numel=numel))
+                    self.assertTrue(math.isfinite(c), f"non-finite cos for n={n}, lr={lr}, seed={seed}")
+                    self.assertGreaterEqual(c, -1.0, f"cos < -1 for n={n}, lr={lr}, seed={seed}: {c}")
+                    self.assertLessEqual(c, 1.0, f"cos > 1 for n={n}, lr={lr}, seed={seed}: {c}")
+                    if lr <= 1e-4:
+                        self.assertEqual(c, 0.0, f"sub-floor step should gate to 0 (n={n}, lr={lr}, seed={seed})")
+
+    def test_radial_cos_small_tensors_do_not_pollute_global_mean(self):
+        """Small tensors near the bf16 floor must gate to 0 instead of polluting ``optim/radial_cos``."""
+        g = torch.Generator().manual_seed(33)
+        w_big = torch.randn(256, 256, generator=g) * 0.02
+        u = torch.randn(256, 256, generator=g) * 0.02
+        u -= (u * w_big).sum() / w_big.pow(2).sum() * w_big
+        u *= w_big.norm() / u.norm()
+        c_target = 0.18
+        d_big = 3e-3 * (c_target * w_big + math.sqrt(1.0 - c_target**2) * u)
+
+        softmax_offset = torch.randn(16, generator=g)
+        d_offset = torch.randn(16, generator=g) * 1e-4
+        ln_weight = 1.0 + torch.randn(1024, generator=g) * 0.1
+        d_ln = torch.randn(1024, generator=g) * 1e-5
+
+        names = [
+            "decoder.layers.0.self_attention.linear_qkv.weight",
+            "decoder.layers.0.self_attention.core_attention.softmax_offset",
+            "decoder.layers.9.self_attention.k_layernorm.weight",
+        ]
+        thetas = [w_big, softmax_offset, ln_weight]
+        deltas = [d_big, d_offset, d_ln]
+
+        opt = _FakeDistOpt(thetas[0])
+        for theta in thetas[1:]:
+            main = theta.detach().clone().float()
+            opt.shard_fp32_from_float16_groups[0].append(main)
+            opt.shard_float16_groups[0].append(main.to(torch.bfloat16))
+        models = opt.shard_float16_groups[0]
+        model_obj = SimpleNamespace(named_parameters=lambda: list(zip(names, models, strict=True)))
+        monitor = OptimUpdateMonitor(radial_cos=True, per_param=True, model=model_obj)
+        self.assertTrue(monitor.attach_optimizer(opt))
+        try:
+            for main, d in zip(opt.shard_fp32_from_float16_groups[0], deltas, strict=True):
+                main.add_(d)
+            opt._copy_main_params_to_model_params()
+            got = monitor.step()
+        finally:
+            monitor.remove_hooks()
+
+        for name in names:
+            val = got[f"optim/radial_cos/{name}"]
+            self.assertTrue(math.isfinite(val))
+            self.assertGreaterEqual(val, -1.0)
+            self.assertLessEqual(val, 1.0)
+        self.assertAlmostEqual(got[f"optim/radial_cos/{names[0]}"], c_target, delta=0.02)
+        self.assertEqual(got[f"optim/radial_cos/{names[1]}"], 0.0)
+        self.assertEqual(got[f"optim/radial_cos/{names[2]}"], 0.0)
+        self.assertAlmostEqual(got["optim/radial_cos"], got[f"optim/radial_cos/{names[0]}"] / 3.0, places=6)
+
+    def test_radial_cos_pinned_hyperball_and_free_float_avoid_cancellation(self):
+        """Computing ``<b, a - b>`` directly avoids ``<a, b> - ||b||^2`` cancellation on 1M-elem matrices.
+
+        With the old ``cs - ss_b`` subtraction, fp32 cancellation biased a (1024, 1024) pinned
+        Hyperball matrix from -0.0016 to -0.0276 at lr=3e-3, and flipped a +0.18 free-float
+        matrix to -0.068 at lr=3e-4.
+        """
+        g = torch.Generator().manual_seed(42)
+        n = 1024 * 1024
+        w = torch.randn(n, generator=g) * 0.02
+        u = torch.randn(n, generator=g) * 0.02
+        u -= (u.dot(w) / w.dot(w)) * w
+        u *= w.norm() / u.norm()
+
+        for lr in (1.2e-2, 3e-3):
+            w_new = w + lr * u
+            w_new *= w.norm() / w_new.norm()
+            delta = w_new - w
+            _, got = self._run_step_radial_cos(w, delta)
+            self.assertAlmostEqual(got["optim/radial_cos"], -lr / 2.0, delta=2e-3)
+
+        c_target = 0.18
+        for lr in (3e-3, 3e-4):
+            delta = lr * (c_target * w + math.sqrt(1.0 - c_target**2) * u)
+            _, got = self._run_step_radial_cos(w, delta)
+            self.assertAlmostEqual(got["optim/radial_cos"], c_target, delta=0.03)
+
+    def test_radial_cos_zero_init_and_hard_bounds_guard(self):
+        """Zero-initialized params and non-finite inputs report 0; extreme ratios clamp to [-1, 1]."""
+        torch.manual_seed(34)
+        _, got = self._run_step_radial_cos(torch.zeros(16), torch.randn(16) * 1e-3)
+        self.assertEqual(got["optim/radial_cos"], 0.0)
+
+        rc = optim_update_module._radial_cos
+        self.assertEqual(
+            float(rc(torch.tensor(1.0), torch.tensor(0.0), torch.tensor(5.0), torch.tensor(1.0), True, 16)),
+            1.0,
+        )
+        self.assertEqual(
+            float(rc(torch.tensor(1.0), torch.tensor(0.0), torch.tensor(-5.0), torch.tensor(1.0), True, 16)),
+            -1.0,
+        )
+        self.assertEqual(
+            float(rc(torch.tensor(1.0), torch.tensor(0.0), torch.tensor(float("nan")), torch.tensor(1.0), True, 16)),
+            0.0,
+        )
+        self.assertEqual(
+            float(rc(torch.tensor(1.0), torch.tensor(0.0), torch.tensor(float("inf")), torch.tensor(1.0), True, 16)),
+            0.0,
+        )
+
     def test_debias_keeps_small_updates_accurate(self):
         """A bf16 theta_old rounds, which inflates the raw difference once the update is
         near the bf16 resolution — 11x at lr 3e-6. Debiasing must hold ~1.0x across the

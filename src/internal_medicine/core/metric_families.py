@@ -109,7 +109,7 @@ METRIC_TAXONOMY: dict[str, dict] = {
             ("balance", "负载均衡", r"^(assignment_load|gate_mass)_"),
             ("norm", "专家范数与 bias", r"^(expert_norm|expert_bias|score_sum|bias_affinity)"),
             ("spectrum", "gate 谱性质", r"gate_(stable_rank|singular_entropy)"),
-            ("act", "激活量级", r"_act_(abs_max|mean|norm)$|^routed_act|^shared_act"),
+            ("act", "激活量级", r"_act_(abs_max|mean|norm)$|^routed_act|^shared_act|^swiglu_clamp_rate$"),
             ("shared", "共享 vs 路由", r"^shared_"),
             ("expert", "按专家分布", r"^expert_(token|weight)_share"),
             ("card", "按卡负载（EP 组内）", r"^card_tokens_"),

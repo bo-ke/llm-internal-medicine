@@ -21,6 +21,7 @@ from .moe_metrics import (
     compute_router_entropy,
     compute_shared_expert_norm,
     compute_shared_routed_ratio,
+    compute_swiglu_clamp_rate,
     compute_topk_score_sum,
 )
 
@@ -69,6 +70,8 @@ _EXPERT_METRICS = (
     "shared_expert_norm",
     "shared_routed_ratio",
 )
+
+_SWIGLU_CLAMP_METRIC = "swiglu_clamp_rate"
 
 
 class MoESpecialistMonitor(TorchProbe):
@@ -139,6 +142,10 @@ class MoESpecialistMonitor(TorchProbe):
         for layer_idx, moe_layer in moe_layers:
             for name in (*_ROUTER_METRICS, *_EXPERT_METRICS):
                 self.declare_layer_metric(layer_idx, name)
+            experts = getattr(moe_layer, "experts", None)
+            clamp_val = self._swiglu_clamp_value(experts)
+            if clamp_val is not None and hasattr(experts, "linear_fc1"):
+                self.declare_layer_metric(layer_idx, _SWIGLU_CLAMP_METRIC)
             # Load-balance ratios need globally-reduced per-expert counts. Prefer
             # router.global_tokens_per_expert (global_aux_loss path); fall back to
             # the expert-bias path when only that is available. Declare the metrics
@@ -158,6 +165,18 @@ class MoESpecialistMonitor(TorchProbe):
                     self.declare_layer_metric(layer_idx, name)
         return moe_layers
 
+    @staticmethod
+    def _swiglu_clamp_value(experts) -> float | None:
+        if experts is None:
+            return None
+        cfg = getattr(experts, "config", None)
+        if cfg is None or not getattr(cfg, "gated_linear_unit", False):
+            return None
+        val = getattr(cfg, "activation_func_clamp_value", None)
+        if val is None or val <= 0:
+            return None
+        return float(val)
+
     def _attach_hooks(self, targets: list[tuple[int, nn.Module]]):
         for layer_idx, moe_layer in targets:
             self._monitored_moe_layers.append((layer_idx, weakref.ref(moe_layer)))
@@ -167,8 +186,38 @@ class MoESpecialistMonitor(TorchProbe):
                     self.timed_hook("router", self._make_router_hook(layer_idx, moe_layer))
                 )
                 self.hooks.append(hook)
+            experts = getattr(moe_layer, "experts", None)
+            clamp_val = self._swiglu_clamp_value(experts)
+            if clamp_val is not None and hasattr(experts, "linear_fc1"):
+                glu_interleave = getattr(getattr(experts, "config", None), "moe_mlp_glu_interleave_size", None)
+                hook = experts.linear_fc1.register_forward_hook(
+                    self.timed_hook(
+                        "swiglu_clamp",
+                        self._make_swiglu_clamp_hook(layer_idx, clamp_val, glu_interleave),
+                    )
+                )
+                self.hooks.append(hook)
 
         logger.info(f"[MoEMonitor] Registered {len(self.hooks)} hooks on {len(targets)} layers.")
+
+    def _make_swiglu_clamp_hook(self, layer_idx: int, clamp_value: float, glu_interleave_size: int | None):
+        def hook_fn(_module, _inputs, outputs):
+            if not self._should_monitor():
+                return
+            try:
+                fc1_out = outputs[0] if isinstance(outputs, tuple) else outputs
+                if not isinstance(fc1_out, torch.Tensor) or fc1_out.numel() == 0:
+                    return
+                with torch.no_grad():
+                    rate = compute_swiglu_clamp_rate(
+                        fc1_out.detach(), clamp_value, glu_interleave_size=glu_interleave_size
+                    )
+                self.record_layer_metric(layer_idx, _SWIGLU_CLAMP_METRIC, rate)
+            except Exception as e:
+                if self.verbose:
+                    logger.error(f"[MoEMonitor] SwiGLU clamp hook error layer {layer_idx}: {e}")
+
+        return hook_fn
 
     def _patch_expert_bias_update(self):
         """Piggyback on mcore's per-global-batch expert-bias update to emit
@@ -406,6 +455,7 @@ class MoESpecialistMonitor(TorchProbe):
 
     def _compute_router_metrics(self, layer_idx, router, outputs, _moe_layer):
         topk = getattr(router, "topk", None)
+        num_experts = getattr(router, "num_experts", None) or getattr(router, "num_moe_experts", None)
         scores_for_aux_loss = getattr(router, "_cached_scores_for_aux_loss", None)
 
         if scores_for_aux_loss is not None:
@@ -415,6 +465,21 @@ class MoESpecialistMonitor(TorchProbe):
                 self.record_layer_metric(layer_idx, "score_sum_mean", stats["score_sum_mean"])
                 self.record_layer_metric(layer_idx, "score_sum_min", stats["score_sum_min"])
                 self.record_layer_metric(layer_idx, "score_sum_max", stats["score_sum_max"])
+        elif isinstance(outputs, tuple) and len(outputs) >= 1 and isinstance(outputs[0], torch.Tensor):
+            # Fallback when seq_aux_loss / aux_loss is disabled so _apply_aux_loss
+            # never fires: read routing probabilities directly from router outputs.
+            probs = outputs[0].detach()
+            if probs.dim() == 2 and probs.numel() > 0:
+                is_full_dist = num_experts is not None and probs.shape[-1] == num_experts and (
+                    topk is None or num_experts > topk
+                )
+                if is_full_dist:
+                    self.record_layer_metric(layer_idx, "router_entropy", compute_router_entropy(probs))
+                if topk is not None:
+                    stats = compute_topk_score_sum(probs, topk)
+                    self.record_layer_metric(layer_idx, "score_sum_mean", stats["score_sum_mean"])
+                    self.record_layer_metric(layer_idx, "score_sum_min", stats["score_sum_min"])
+                    self.record_layer_metric(layer_idx, "score_sum_max", stats["score_sum_max"])
 
         if hasattr(router, "expert_bias") and router.expert_bias is not None:
             self.record_layer_metric(layer_idx, "expert_bias_mean", router.expert_bias.mean())
@@ -455,21 +520,19 @@ class MoESpecialistMonitor(TorchProbe):
                 w1 = experts.weight1.data.view(num_experts, hidden_size, -1)
                 w2 = experts.weight2.data.view(num_experts, -1, hidden_size)
                 for i in range(num_experts):
-                    combined = torch.cat([w1[i].flatten(), w2[i].flatten()])
-                    expert_weights.append(combined)
+                    expert_weights.append((w1[i], w2[i]))
             elif hasattr(experts, "linear_fc1"):
                 num_experts = experts.num_local_experts
                 for i in range(num_experts):
                     w1 = getattr(experts.linear_fc1, f"weight{i}", None)
                     w2 = getattr(experts.linear_fc2, f"weight{i}", None)
                     if w1 is not None and w2 is not None:
-                        combined = torch.cat([w1.data.flatten(), w2.data.flatten()])
-                        expert_weights.append(combined)
+                        expert_weights.append((w1.data, w2.data))
             elif hasattr(experts, "local_experts"):
                 for expert in experts.local_experts:
-                    weights = [p.data.flatten() for p in expert.parameters()]
+                    weights = tuple(p.data for p in expert.parameters())
                     if weights:
-                        expert_weights.append(torch.cat(weights))
+                        expert_weights.append(weights)
 
             if expert_weights:
                 stats = compute_expert_norms(expert_weights)

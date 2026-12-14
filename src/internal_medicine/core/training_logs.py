@@ -59,6 +59,21 @@ MAX_AGGREGATED_SUFFIXES = (
     # grad_health's NaN/Inf fraction: max across ranks so a localized overflow is
     # not diluted to near-zero by the clean ranks.
     "nonfinite_fraction",
+    # csa2_health / engram_health worst-case failure rates and peak injection
+    # magnitude: match Probe.MAX_AGGREGATED so cross-rank / cross-PP reduction
+    # preserves peaks instead of diluting them by world_size or stage count.
+    "idx_relu_dead_head_rate",
+    "idx_local_collapse_rate",
+    "comp_gate_sat_ratio",
+    "gate_sat_low",
+    "gate_sat_high",
+    "inject_ratio",
+)
+
+MIN_AGGREGATED_SUFFIXES = (
+    # csa2_health worst-case margin and candidate recall: match Probe.MIN_AGGREGATED.
+    "idx_topk_boundary_margin",
+    "idx_cand_hit_rate",
 )
 
 # Absolute-threshold channel counts: the threshold is the trailing token
@@ -178,7 +193,7 @@ class TrainingLogs:
 
     @staticmethod
     def _is_min_metric(key: str) -> bool:
-        return "/min" in key or key.endswith("_min")
+        return "/min" in key or key.endswith("_min") or key.endswith(MIN_AGGREGATED_SUFFIXES)
 
     def __getitem__(self, v):
         return self.meters[v]

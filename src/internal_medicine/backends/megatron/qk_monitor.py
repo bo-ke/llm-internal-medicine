@@ -63,6 +63,9 @@ class QKStatsMonitor(TorchProbe):
         self.tp_size = 1
         self.tp_rank = 0
         self.tp_group = None
+        self.cp_size = 1
+        self._warned_packed_cp = False
+        self._warned_csa2 = False
 
     def register_hooks(self, model: nn.Module):
         self._init_parallel_state()
@@ -81,6 +84,9 @@ class QKStatsMonitor(TorchProbe):
                 self.tp_rank = parallel_state.get_tensor_model_parallel_rank()
                 self.pp_rank = parallel_state.get_pipeline_model_parallel_rank()
                 self.tp_group = parallel_state.get_tensor_model_parallel_group()
+                cp_getter = getattr(parallel_state, "get_context_parallel_world_size", None)
+                if callable(cp_getter):
+                    self.cp_size = int(cp_getter() or 1)
         except ImportError:
             pass
 
@@ -125,6 +131,15 @@ class QKStatsMonitor(TorchProbe):
             if is_identity_module(attn):
                 attn = getattr(inner, "attention", None)
             if not is_identity_module(attn):
+                core_attn = getattr(attn, "core_attention", None)
+                if core_attn is not None and type(core_attn).__name__ == "CompressedSparseAttention2":
+                    if not self._warned_csa2:
+                        self._warned_csa2 = True
+                        logger.info(
+                            "[QKMonitor] Skipping CompressedSparseAttention2 layers; "
+                            "use csa2_health for CSA2 sparse attention monitoring."
+                        )
+                    continue
                 attention_layers.append((global_idx, attn))
         return attention_layers
 
@@ -157,6 +172,15 @@ class QKStatsMonitor(TorchProbe):
 
                 with torch.no_grad():
                     if is_thd and cu_seqlens is not None:
+                        if self.cp_size > 1:
+                            if not self._warned_packed_cp:
+                                self._warned_packed_cp = True
+                                logger.warning(
+                                    "[QKMonitor] Skipping packed (THD) QK stats under CP=%d "
+                                    "(global cu_seqlens does not align with CP-sharded local Q/K).",
+                                    self.cp_size,
+                                )
+                            return
                         stats = compute_qk_stats_packed(
                             query,
                             key,

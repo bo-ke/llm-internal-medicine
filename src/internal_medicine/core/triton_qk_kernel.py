@@ -790,6 +790,7 @@ def qk_stats_packed_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    heads_per_group: tl.constexpr = 1,
 ):
     """Packed (THD) variant of ``qk_stats_partial_kernel``.
 
@@ -813,9 +814,9 @@ def qk_stats_packed_kernel(
     pid_m = tl.program_id(1)
 
     head_idx = pid_head
+    k_head_idx = head_idx // heads_per_group
     q_base = Q_ptr + head_idx * stride_q_head
-    # GQA is expanded on the host (repeat_interleave), so K shares Q's head idx.
-    k_base = K_ptr + head_idx * stride_k_head
+    k_base = K_ptr + k_head_idx * stride_k_head
 
     m_start = pid_m * BLOCK_M
     m_offsets = m_start + tl.arange(0, BLOCK_M)

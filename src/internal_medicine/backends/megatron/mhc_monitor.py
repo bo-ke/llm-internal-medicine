@@ -34,13 +34,14 @@ registration): see ``.claude/skills/monitor-hook-perf-rules``.
 """
 
 import logging
+import weakref
 
 import torch
 import torch.nn as nn
 
 from .base import TorchProbe
-from .layer_discovery import find_transformer_layers, is_identity_module, unwrap_layer
-from .mhc_metrics import amax_gain, gate_stats
+from .layer_discovery import find_transformer_layers, is_identity_module, resolve_config, unwrap_layer
+from .mhc_metrics import amax_gain, gate_stats, sinkhorn_ds_error, stream_entropy_norm
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,18 @@ _METRIC_NAMES = (
     "amax_gain_bwd",
     "composite_amax_gain_fwd",
     "composite_amax_gain_bwd",
+    "h_res_ds_err",
+    "h_res_stream_entropy",
+)
+
+_PARAM_METRIC_NAMES = (
+    "alpha_pre",
+    "alpha_post",
+    "alpha_res",
+    "bias_pre_mean",
+    "bias_post_mean",
+    "bias_res_mean",
+    "bias_norm",
 )
 
 # (component_name, layer attribute) — attn runs before mlp in the layer forward.
@@ -104,6 +117,14 @@ class MHCHealthMonitor(TorchProbe):
         )
         # chunk_id -> running composite mapping [s*b, n, n], detached (no graph).
         self._composite: dict[int, torch.Tensor] = {}
+        # Order tracking per chunk so non-monotonic execution (full recompute reverse
+        # replay or recompute_skip_layers interleaving) never produces a bogus
+        # non-commutative matrix product.
+        self._last_order_key: dict[int, tuple[int, int]] = {}
+        self._composite_disabled_chunks: set[int] = set()
+        self._tainted_chunks: set[int] = set()
+        # (layer_idx, component, weakref(hc_module)) for step-level param stats.
+        self._param_modules: list[tuple[int, str, weakref.ref]] = []
         # (module, original_compute_mappings) pairs, for remove_hooks() restoration.
         self._wrapped: list[tuple[nn.Module, object]] = []
 
@@ -152,13 +173,44 @@ class MHCHealthMonitor(TorchProbe):
     # Three-phase setup: prepare (declare) -> allocate -> attach
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _has_learnable_params(mod: nn.Module) -> bool:
+        return (
+            isinstance(getattr(mod, "alpha_pre", None), torch.Tensor)
+            and isinstance(getattr(mod, "alpha_post", None), torch.Tensor)
+            and isinstance(getattr(mod, "alpha_res", None), torch.Tensor)
+            and isinstance(getattr(mod, "bias", None), torch.Tensor)
+        )
+
+    @staticmethod
+    def _recompute_breaks_composite_order(model: nn.Module) -> bool:
+        cfg = resolve_config(model)
+        if cfg is None:
+            return False
+        if getattr(cfg, "recompute_granularity", None) == "full":
+            return True
+        skip = getattr(cfg, "recompute_skip_layers", None)
+        if isinstance(skip, str):
+            return skip.strip().lower() not in ("", "false", "none", "off")
+        return bool(skip)
+
     def _prepare_layers(self, model: nn.Module, chunk_id: int, layer_offset: int = 0):
         entries = self._find_hc_modules(model, layer_offset=layer_offset)
         if not entries:
             return []
-        for global_idx, comp, _ in entries:
+        if self._recompute_breaks_composite_order(model):
+            self._composite_disabled_chunks.add(chunk_id)
+            logger.info(
+                "[MHCMonitor] full recompute / recompute_skip_layers active on chunk %d; "
+                "skipping composite_amax_gain_* (single-layer metrics remain active).",
+                chunk_id,
+            )
+        for global_idx, comp, mod in entries:
             for name in _METRIC_NAMES:
                 self.declare_layer_metric(global_idx, f"{comp}_{name}")
+            if self._has_learnable_params(mod):
+                for name in _PARAM_METRIC_NAMES:
+                    self.declare_layer_metric(global_idx, f"{comp}_{name}")
         # The chunk root is the first hc module executed on this stage; it resets the
         # composite each forward. Lowest layer index, attn before mlp within a layer.
         root = min((gi, comp != "attn") for gi, comp, _ in entries)
@@ -169,6 +221,8 @@ class MHCHealthMonitor(TorchProbe):
             orig = mod.compute_mappings
             mod.compute_mappings = self._make_capture(orig, layer_idx, comp, chunk_id, is_root)
             self._wrapped.append((mod, orig))
+            if self._has_learnable_params(mod):
+                self._param_modules.append((layer_idx, comp, weakref.ref(mod)))
         logger.info(f"[MHCMonitor] Wrapped {len(self._wrapped)} hyper-connection modules.")
 
     def register_hooks(self, model: nn.Module):
@@ -198,15 +252,45 @@ class MHCHealthMonitor(TorchProbe):
             except AttributeError:
                 mod.compute_mappings = orig
         self._wrapped = []
+        self._param_modules = []
         self._composite.clear()
+        self._last_order_key.clear()
+        self._tainted_chunks.clear()
+        self._composite_disabled_chunks.clear()
         super().remove_hooks()
 
+    def _record_param_stats(self):
+        """Record learnable alpha_{pre,post,res} and bias stats once per monitored step."""
+        with torch.no_grad():
+            for layer_idx, comp, mod_ref in self._param_modules:
+                mod = mod_ref()
+                if mod is None:
+                    continue
+                try:
+                    n = int(getattr(mod, "n", 0) or 0)
+                    self.record_layer_metric(layer_idx, f"{comp}_alpha_pre", mod.alpha_pre.detach().float().mean())
+                    self.record_layer_metric(layer_idx, f"{comp}_alpha_post", mod.alpha_post.detach().float().mean())
+                    self.record_layer_metric(layer_idx, f"{comp}_alpha_res", mod.alpha_res.detach().float().mean())
+                    bias = mod.bias.detach().float()
+                    self.record_layer_metric(layer_idx, f"{comp}_bias_norm", torch.linalg.vector_norm(bias))
+                    if n > 0 and bias.numel() >= 2 * n + n * n:
+                        self.record_layer_metric(layer_idx, f"{comp}_bias_pre_mean", bias[:n].mean())
+                        self.record_layer_metric(layer_idx, f"{comp}_bias_post_mean", bias[n : 2 * n].mean())
+                        self.record_layer_metric(layer_idx, f"{comp}_bias_res_mean", bias[2 * n : 2 * n + n * n].mean())
+                except Exception as e:
+                    if self.verbose:
+                        logger.error(f"[MHCMonitor] Param stats error layer {layer_idx}/{comp}: {e}")
+
     def step(self):
+        if self._should_monitor(in_forward=False):
+            self._record_param_stats()
         super().step()
         # Release the running composite between train steps so a [s*b, n, n]
         # buffer never sits idle in VRAM; the root reseeds it next forward, so
         # clearing is correctness-neutral.
         self._composite.clear()
+        self._last_order_key.clear()
+        self._tainted_chunks.clear()
 
     # ------------------------------------------------------------------
     # Capture wrapper (the hot path)
@@ -247,23 +331,53 @@ class MHCHealthMonitor(TorchProbe):
 
                     self.record_layer_metric(layer_idx, f"{component}_amax_gain_fwd", amax_gain(h_res, dim=-1))
                     self.record_layer_metric(layer_idx, f"{component}_amax_gain_bwd", amax_gain(h_res, dim=-2))
+                    self.record_layer_metric(layer_idx, f"{component}_h_res_ds_err", sinkhorn_ds_error(h_res))
+                    self.record_layer_metric(
+                        layer_idx, f"{component}_h_res_stream_entropy", stream_entropy_norm(h_res)
+                    )
 
-                    # Composite mapping M_k = h_res_k @ M_{k-1} (per token).
-                    s, b, n, _ = h_res.shape
-                    hb = h_res.reshape(s * b, n, n)
-                    prev = self._composite.get(chunk_id)
-                    # Reset at the chunk root each forward; also self-heals on first
-                    # fire / shape drift (variable s*b across microbatches). identity @
-                    # h_res == h_res, so seed with h_res; clone() so the slot owns a
-                    # fresh buffer and never pins the model's h_res storage.
-                    if is_root or prev is None or prev.shape != hb.shape:  # noqa: SIM108
-                        M = hb.clone()
-                    else:
-                        M = torch.bmm(hb, prev)  # fresh tensor, no graph
-                    self._composite[chunk_id] = M
-
-                    self.record_layer_metric(layer_idx, f"{component}_composite_amax_gain_fwd", amax_gain(M, dim=-1))
-                    self.record_layer_metric(layer_idx, f"{component}_composite_amax_gain_bwd", amax_gain(M, dim=-2))
+                    # Composite mapping M_k = h_res_k @ M_{k-1} (per token) is only
+                    # meaningful when layers execute in strict forward order. Skip when
+                    # full recompute / recompute_skip_layers is configured or non-monotonic
+                    # layer execution is observed at runtime.
+                    if chunk_id not in self._composite_disabled_chunks and chunk_id not in self._tainted_chunks:
+                        order_key = (layer_idx, 0 if component == "attn" else 1)
+                        s, b, n, _ = h_res.shape
+                        hb = h_res.reshape(s * b, n, n)
+                        prev = self._composite.get(chunk_id)
+                        last_key = self._last_order_key.get(chunk_id)
+                        if is_root:
+                            M = hb.clone()
+                            self._composite[chunk_id] = M
+                            self._last_order_key[chunk_id] = order_key
+                            self.record_layer_metric(
+                                layer_idx, f"{component}_composite_amax_gain_fwd", amax_gain(M, dim=-1)
+                            )
+                            self.record_layer_metric(
+                                layer_idx, f"{component}_composite_amax_gain_bwd", amax_gain(M, dim=-2)
+                            )
+                        elif (
+                            prev is not None
+                            and prev.shape == hb.shape
+                            and last_key is not None
+                            and order_key > last_key
+                        ):
+                            M = torch.bmm(hb, prev)  # fresh tensor, no graph
+                            self._composite[chunk_id] = M
+                            self._last_order_key[chunk_id] = order_key
+                            self.record_layer_metric(
+                                layer_idx, f"{component}_composite_amax_gain_fwd", amax_gain(M, dim=-1)
+                            )
+                            self.record_layer_metric(
+                                layer_idx, f"{component}_composite_amax_gain_bwd", amax_gain(M, dim=-2)
+                            )
+                        else:
+                            # Out-of-order replay (e.g. reverse recompute or interleaved
+                            # skip layers): taint this chunk for the current step so we
+                            # never emit a scrambled non-commutative composite product.
+                            self._tainted_chunks.add(chunk_id)
+                            self._composite.pop(chunk_id, None)
+                            self._last_order_key.pop(chunk_id, None)
             except Exception as e:
                 if self.verbose:
                     logger.error(f"[MHCMonitor] Error layer {layer_idx}/{component}: {e}")

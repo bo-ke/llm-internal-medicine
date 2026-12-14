@@ -22,8 +22,9 @@ from .layer_discovery import (
 from .massive_activation_metrics import (
     DEFAULT_ABSOLUTE_THRESHOLDS,
     _threshold_key,
+    _token_rms,
     compute_activation_scale_stats,
-    compute_grad_gain_bounds,
+    compute_grad_gain_bounds_from_rms,
     compute_hidden_spectral_entropy,
     compute_logit_lens_entropy,
     compute_per_channel_max,
@@ -529,14 +530,27 @@ class MassiveActivationMonitor(TorchProbe):
                 state: dict[str, torch.Tensor] = {}
 
                 def save_grad_out(grad):
-                    state["dy"] = grad.detach()
+                    with torch.no_grad():
+                        g = grad.detach()
+                        if g.numel() == 0 or g.shape[-1] == 0:
+                            return
+                        # Store only per-token FP32 RMS [T] (~64 KB at 16k tokens)
+                        # instead of pinning the full [T, 1, 4*H] BF16 grad (640 MB)
+                        # across the entire layer backward.
+                        state["dy_rms"] = _token_rms(g)
 
                 def record_grad_gain(grad):
-                    grad_out = state.pop("dy", None)
-                    if grad_out is None:
+                    out_rms = state.pop("dy_rms", None)
+                    if out_rms is None:
                         return
                     with torch.no_grad():
-                        tensor_metrics = compute_grad_gain_bounds(grad_in=grad.detach(), grad_out=grad_out)
+                        g = grad.detach()
+                        if g.numel() == 0 or g.shape[-1] == 0:
+                            return
+                        in_rms = _token_rms(g)
+                        if in_rms.shape != out_rms.shape:
+                            return
+                        tensor_metrics = compute_grad_gain_bounds_from_rms(in_rms=in_rms, out_rms=out_rms)
                     for name, val in tensor_metrics.items():
                         self.record_layer_metric(layer_idx, name, val)
 

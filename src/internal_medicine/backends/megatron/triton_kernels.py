@@ -79,6 +79,7 @@ def compute_qk_stats_triton(
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,
+        heads_per_group=heads_per_group,
     )
 
     return {
@@ -232,16 +233,13 @@ def compute_qk_stats_triton_packed(
     cu_seqlens: torch.Tensor,
     causal: bool = True,
     attn_sink: torch.Tensor | None = None,
+    heads_per_group: int = 1,
 ) -> dict:
     """Packed (THD) QK statistics via the split-M Triton kernel.
 
-    Input: [H, T, D] (GQA already repeat_interleave-expanded, batch flattened).
-    Reduces the per-M-block partial buffers into per-head stats using row-first
-    mean semantics (mean over valid rows of each row's mean logit), matching
-    the dense ``qk_stats_partial_kernel`` reduction.
-
-    ``attn_sink``: optional per-query-head sink logit ``[H]`` folded into the
-    softmax denominator on top of the per-sequence sink column.
+    Input: ``q`` ``[H_q, T, D]``, ``k`` ``[H_k, T, D]`` where ``H_q = H_k * heads_per_group``.
+    K is indexed via ``head_idx // heads_per_group`` inside the kernel without
+    host-side ``repeat_interleave`` expansion.
     """
     num_heads, total_tokens, head_dim = q.shape
     scale = 1.0 / (head_dim**0.5)
@@ -304,6 +302,7 @@ def compute_qk_stats_triton_packed(
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,
+        heads_per_group=heads_per_group,
     )
 
     # Reduce partials over the M-block dim -> per-head [H].
@@ -441,23 +440,25 @@ def compute_qk_stats_packed(
 
     Respects per-sequence boundaries from ``cu_seqlens`` so no attention
     leaks across packed sequences and each sequence's sink is its own first
-    token. GQA is expanded on the host (matching ``compute_qk_stats``), then
-    the tensors are permuted to [H, T, D] before dispatch.
+    token. When ``use_triton=True``, GQA/MQA maps K heads inside the Triton
+    kernel via ``heads_per_group`` without materializing a ``repeat_interleave``
+    copy of K.
 
     ``attn_sink``: optional per-query-head sink logit ``[H]`` (softmax_offset).
     """
     total_tokens, num_q_heads, head_dim = q.shape
     _, num_k_heads, _ = k.shape
-
-    if num_q_heads != num_k_heads:
-        heads_per_group = num_q_heads // num_k_heads
-        k = k.repeat_interleave(heads_per_group, dim=1)
+    heads_per_group = num_q_heads // num_k_heads if num_q_heads != num_k_heads else 1
 
     # [T, H, D] -> [H, T, D]
     q = q.permute(1, 0, 2).contiguous()
-    k = k.permute(1, 0, 2).contiguous()
-
     if use_triton:
-        return compute_qk_stats_triton_packed(q, k, cu_seqlens, causal, attn_sink=attn_sink)
+        k = k.permute(1, 0, 2).contiguous()
+        return compute_qk_stats_triton_packed(
+            q, k, cu_seqlens, causal, attn_sink=attn_sink, heads_per_group=heads_per_group
+        )
 
+    if heads_per_group > 1:
+        k = k.repeat_interleave(heads_per_group, dim=1)
+    k = k.permute(1, 0, 2).contiguous()
     return compute_qk_stats_pytorch_packed(q, k, cu_seqlens, causal, attn_sink=attn_sink)

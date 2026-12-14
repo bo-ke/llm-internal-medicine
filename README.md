@@ -2,12 +2,12 @@
 
 训练时模型健康的实时监控框架，通过 forward hook 零侵入式采集指标，不影响训练梯度。
 
-包含十二大监控模块：
-- **[MoE Health](./docs/moe_specialist.md)** — MoE 专家系统健康监控 (28 核心指标；另含 router_margin / assignment_load / gate_mass / act 等后端相关族，详见下表)
-- **[QK Stats](./docs/qk_logits.md)** — 注意力 QK 统计监控 (megatron 9 指标；paddlefleet 另含 `entropy_std` / `attn_sink_logit` / q·k·v 范数 + CSA/HCA 层 2 项)
+包含十四大监控模块：
+- **[MoE Health](./docs/moe_specialist.md)** — MoE 专家系统健康监控 (28 核心指标；megatron 另含 `swiglu_clamp_rate`，paddlefleet 另含 router_margin / assignment_load / gate_mass / act 等族，详见下表)
+- **[QK Stats](./docs/qk_logits.md)** — 注意力 QK 统计监控 (megatron 9 指标，跳过 CSA2 与 CP>1 packed 路径；paddlefleet 另含 `entropy_std` / `attn_sink_logit` / q·k·v 范数 + CSA/HCA 层 2 项)
 - **[Massive Activation Health](./docs/massive_activation.md)** — Residual Stream Massive Activation 健康监控 (megatron 与 paddlefleet 各有专有指标，详见下表)
 - **[PLE Health](./docs/ple_health.md)** — Per-Layer Embedding 健康监控 (7 指标；仅 megatron)
-- **[mHC Health](./docs/mhc_health.md)** — Manifold-Constrained Hyper-Connections 映射监控 (每 hc 模块 29 标量指标 + `n²+2n` 条逐元素映射序列，megatron 后端仅前 8 条标量；仅在开启 mHC 层时生效)
+- **[mHC Health](./docs/mhc_health.md)** — Manifold-Constrained Hyper-Connections 映射监控 (paddlefleet 每 hc 模块 29 标量 + `n²+2n` 逐元素序列；megatron 后端每 hc 模块 17 标量，含单层 `h_res_ds_err`/`h_res_stream_entropy` 与 step 级 `alpha`/`bias` 参数统计；仅在开启 mHC 层时生效)
 - **[KDA Health](./docs/kda_health.md)** — Kimi Delta Attention 线性注意力层的衰减/写入/读出三通路监控 (8 指标；仅 paddlefleet；仅在模型含 KDA 层时生效)
 - **DSA Health** — DeepSeek Sparse Attention 的 indexer 健康度、选择结构、与主干稠密 attention 的一致性 (`attn_recall` / `KL`)、以及跨层选择重合度 (19 指标；仅 paddlefleet；仅在模型含 DSA 层时生效；CP>1 下 `match` 一族关闭)
 - **VHA Health** — Virtual Head Attention 的 Q Premix (近恒等虚拟头扩展) 与 Linear Postmix (`I + A Bᵗ` 低秩跨头融合) 结构监控 (仅 paddlefleet；仅在 `use_vha_attention` 时生效)
@@ -15,6 +15,8 @@
 - **Attn Update** — QK 乘积增量 `Δ₂ = ΔW_q W_kᵗ + W_q ΔW_kᵗ` / `Δ₃ = ΔW_q ΔW_kᵗ` 的谱监控 (每项 3 指标；仅 paddlefleet；仅权重，不挂 forward hook)
 - **MLP Update** — MoE 专家 MLP 的参数增量 `ΔW_m`，按 (层 × 专家 × gate/up/down) 分开测再按层汇总 (每层 36 指标；仅 paddlefleet；仅权重)
 - **Grad Health** — 反向激活梯度 `dL/d(activation)` 的逐层 L2 健康监控 (每位置 12 指标；paddlefleet + megatron 双后端；`nonfinite_fraction` 与 `rms_depth_ratio` 仅 megatron)
+- **CSA2 Health** — DeepSeek-V4.1 Compressed Sparse Attention 2 监控（indexer 投影量级、采样 ReLU 死头与 top-k 边界 margin、选择有效率与局部坍缩、candidate blocks 命中/利用率、compressor latent 与 r2 门控熵/饱和率；17 指标；仅 megatron；CP-safe、无额外显存峰值；仅在模型含 `CompressedSparseAttention2` 层时生效）
+- **Engram Health** — DeepSeek-V4.1 条件记忆层（Engram）监控（signed-sqrt 上下文门控均值/标准差/高低饱和率、残差注入比 `‖gate·val‖/‖h‖`、及 `wkv`/`q_weight`/`k_weight` 参数范数；8 指标；仅 megatron；仅在模型含 `layer.engram` 时生效）
 
 以及一个挂在**优化器**而不是模型上的模块，**始终装上**（无需点名，调用方零改动；上报频率同样受 `monitor_interval` 门控）：
 - **[Optimizer Update](./docs/optim_update.md)** — `optim/update_rms`、`optim/param_rms`、`optim/update_param_ratio`，与 grad norm 并排看
@@ -147,7 +149,7 @@ setup_internal_medicine()
 {monitor_name}/global_{metric_name}                     # 全局聚合指标
 ```
 
-- `monitor_name`: `ape_health` | `moe_health` | `qk_stats` | `massive_act` | `ple_health` | `mhc_health` | `vha_health` | `attn_update` | `mlp_update` | `kda_health` | `dsa_health` | `grad_health`
+- `monitor_name`: `ape_health` | `moe_health` | `qk_stats` | `massive_act` | `ple_health` | `mhc_health` | `vha_health` | `attn_update` | `mlp_update` | `kda_health` | `dsa_health` | `grad_health` | `csa2_health` | `engram_health`
 - `global_idx`: 全局层索引。优先取模块自带的 `layer.layer_number`（0-based 全局编号）；取不到时回退到
   `pp_rank × local_layers + local_idx`。`num_empty_layers_add_in_head > 0` 时所有层号整体偏移该值，看板对号要减掉
 - `_mtp`: 仅 MTP layer 带有的层类型标记，随指标走现有聚合和日志链路
@@ -160,9 +162,11 @@ setup_internal_medicine()
 
 监控 MoE (Mixture of Experts) 路由、专家权重和负载均衡健康状况。
 
-> **后端差异（重要）**：下表 1–13 两后端都有；**14–18（`load_*`）仅 megatron**；**19–28（gate 谱 /
-> `expert_*_share`）仅 paddlefleet**。megatron 只输出 1–18（router 7 + load 5 + expert 6），paddlefleet 输出
-> 1–13、19–28 以及紧随表后那组 router/负载族。
+> **后端差异（重要）**：下表 1–13 两后端都有；**14–18（`load_*`）与 `swiglu_clamp_rate` 仅 megatron**；**19–28（gate 谱 /
+> `expert_*_share`）仅 paddlefleet**。megatron 输出 1–18（router 7 + load 5 + expert 6）及启用 clamped SwiGLU
+> （`gated_linear_unit=true` 且 `activation_func_clamp_value > 0`）时的 `swiglu_clamp_rate`（归入 `act` 族，分块原 dtype 计算）；
+> 此外 megatron 侧专家/共享权重 L2 范数均已改用零拷贝 `vector_norm` 聚合（无 `torch.cat`/整张 FP32 拷贝），router 指标自动过滤
+> THD 零填充行并在关闭 aux-loss 时回退直接读取 router forward 输出。paddlefleet 输出 1–13、19–28 以及紧随表后那组 router/负载族。
 
 > **层发现（hybrid / mHC）**：`HybridStack` + 层边界 mHC 下 `decoder.layers[i]` 是
 > `HyperConnectionHybridLayer` 包装器，真层在 `.inner_layer` 且不代理属性。monitor 先
@@ -345,7 +349,9 @@ EP 归约批到 `step()` 里做：把各层各微批的本地值 stack 成一个
 
 > **层发现（hybrid / mHC）**：注意力模块取 `unwrap_layer(layer)` 上的 `self_attention` /
 > `attention`（层边界 mHC 的 wrapper 不代理属性）。混合栈里 MLP-only 槽的 `self_attention` 是
-> `IdentityOp` 占位符，会被跳过，不声明填不上的键。
+> `IdentityOp` 占位符，会被跳过，不声明填不上的键。megatron 侧另自动跳过 `CompressedSparseAttention2` 层
+> （由 `csa2_health` 专职监控）以及 CP>1 下的 packed (THD) 路径（避免全局 `cu_seqlens` 与 CP 切片错位），
+> 且 Triton packed 内核原生通过 `heads_per_group` 索引 GQA/MQA 的 K head（无需 host 侧 `repeat_interleave` 拷贝）。
 
 | # | 指标 | 日志键 | 公式 | 级别 | 诊断意义 |
 |---|------|--------|------|------|----------|
@@ -572,11 +578,13 @@ Massive activations 是 pre-norm Transformer 的**架构副产品**，独立于�
 > composite 乘积在一个 PP stage / VPP chunk 内按层序累乘，root 取该 chunk 上最先执行的那个模块，
 > 不要求 chunk 上存在 attention slot。
 
-第 17-29 条对应论文 Eq. (7) 的静态与 pre-sigmoid 部分（`alpha` / `bias` / 门控 logits），
-**目前仅 paddlefleet 后端实现**。megatron 后端只实现其中 **8 条标量**（每 hc 模块）：
-表中第 1-4、9、10 行，加上两条 composite —— 后者在 megatron 侧名为 `composite_amax_gain_fwd` /
-`composite_amax_gain_bwd`（**无 `_max` 后缀，按 mean 归约**）。megatron 不实现第 5-8、11-16 行，
-也没有逐元素映射序列。
+第 17-29 条对应论文 Eq. (7) 的静态与 pre-sigmoid 部分（`alpha` / `bias` / 门控 logits）。
+**megatron 后端**现实现每 hc 模块 **17 条标量**：
+- 映射与增益（10 条）：表中第 1–4、9、10 行，加上 `composite_amax_gain_fwd` / `composite_amax_gain_bwd`（**无 `_max` 后缀，按 mean 归约**），以及 megatron 专有的单层 Sinkhorn 诊断 **`{c}_h_res_ds_err`**（`mean_t(max(max_i|Σ_j h_ij−1|, max_j|Σ_i h_ij−1|))`，Sinkhorn 双随机收敛残差）与 **`{c}_h_res_stream_entropy`**（`mean_t(H(h_res_row)/log n) ∈ [0,1]`，残差流混合多样性）。
+- step 级可学习参数（7 条，存在 `alpha_{pre,post,res}` 与 `bias` 参数时声明）：`{c}_alpha_{pre,post,res}`、`{c}_bias_{pre,post,res}_mean`、`{c}_bias_norm`（`‖bias‖₂`）。
+- **重计算守卫**：配置 `recompute_granularity="full"` / `recompute_skip_layers`，或运行时观测到非单调层序重放时，自动关闭 `composite_amax_gain_{fwd,bwd}`（避免非交换矩阵乘积错序），单层与参数指标照常采集。
+
+megatron 不实现表中第 5–8、11–14、17–20、25/27/29 行及逐元素映射序列（这些仅 paddlefleet 后端提供）。
 
 | # | 指标 | 日志键 | 公式 | 级别 | 诊断意义 |
 |---|------|--------|------|------|----------|
@@ -1106,6 +1114,59 @@ grad-norm clip 报的那个数。
 
 ---
 
+## 十一、CSA2 Health Monitor (csa2_health)
+
+> **仅 megatron 后端**。专用于 DeepSeek-V4.1 的 `CompressedSparseAttention2`（替代 `qk_stats`），不含 CSA2 层的模型为彻底 no-op。
+> 瞬时显存严格控制在 **< 2 MB**（均匀步进采样 `row_samples=32` 行 + 流式 `key_chunk=256` 分块），零 D2H 同步，原生支持 CP>1 与 packed THD 布局。
+
+监控两类 owner 模块：
+- **`CSA2Indexer`（Full + Reindex 层）**：包裹 `_project_inputs` 与 `forward_with_scores`，采集投影量级、采样 ReLU 打分（Reindex 层自动叠加 `candidates` 候选块掩码，与 `_score_projected` 严格一致）、选择有效率、局部窗口坍缩及 candidate blocks 命中/利用率。
+- **`CSA2Compressor`（压缩层）**：包裹 `_project`，采集压缩 latent RMS 及 ratio-2 门控 logits 幅度、熵与饱和率。
+
+| # | 指标 | 日志键 | 公式 | 跨卡模式 | 诊断意义 |
+|---|------|--------|------|----------|----------|
+| 1 | `idx_q_rms` | `csa2_health/layer_{i}/idx_q_rms` | `‖q‖₂ / √N` | mean | Indexer Q 投影量级（zero-copy） |
+| 2 | `idx_k_rms` | `csa2_health/layer_{i}/idx_k_rms` | `‖k‖₂ / √N` | mean | Indexer K 投影量级（共享 K 层应一致） |
+| 3 | `idx_w_rms` | `csa2_health/layer_{i}/idx_w_rms` | `‖w‖₂ / √N` | mean | 逐头权重投影量级 |
+| 4 | `idx_relu_dead_head_rate` | `csa2_health/layer_{i}/idx_relu_dead_head_rate` | 有效行中全因果列 `dot ≤ 0` 的 head 占比 | **max** | Indexer ReLU 死头告警 |
+| 5 | `idx_relu_zero_frac` | `csa2_health/layer_{i}/idx_relu_zero_frac` | 有效 `(row, head, key)` 中 `dot ≤ 0` 占比 | mean | ReLU 稀疏度 |
+| 6 | `idx_topk_score_mean` | `csa2_health/layer_{i}/idx_topk_score_mean` | 选中 top-k 打分均值 | mean | 被选 key 的整体打分水平 |
+| 7 | `idx_topk_boundary_margin` | `csa2_health/layer_{i}/idx_topk_boundary_margin` | `mean(s_k − s_{k+1})` | **min** | Top-k 选择边界清晰度（趋 0 = 选择退化为随机） |
+| 8 | `idx_topk_margin_ratio` | `csa2_health/layer_{i}/idx_topk_margin_ratio` | `mean((s_k − s_{k+1}) / (s_1 − s_{k+1}))` | mean | 尺度无关的边界锐度 |
+| 9 | `idx_valid_ratio` | `csa2_health/layer_{i}/idx_valid_ratio` | 有效非 `-1` 索引占比 | mean | Top-k 槽位填充率 |
+| 10 | `idx_local_collapse_rate` | `csa2_health/layer_{i}/idx_local_collapse_rate` | 选中 key 落在局部窗口 `≤ W` 内的比例 | **max** | 趋 1 = Indexer 退化为纯局部滑窗 |
+| 11 | `idx_cand_hit_rate` | `csa2_health/layer_{i}/idx_cand_hit_rate` | 选中 key 落在 candidate blocks 内的比例 | **min** | 候选块召回率（仅 candidate source / Reindex 层） |
+| 12 | `idx_cand_block_util` | `csa2_health/layer_{i}/idx_cand_block_util` | 至少命中 1 个选中 key 的候选块占比 | mean | 候选块利用率（仅 candidate source / Reindex 层） |
+| 13 | `comp_latent_rms` | `csa2_health/layer_{i}/comp_latent_rms` | `‖latent‖₂ / √N` | mean | Compressor 压缩 latent 量级 |
+| 14 | `comp_gate_logit_abs_mean` | `csa2_health/layer_{i}/comp_gate_logit_abs_mean` | `mean(\|g\|)` | mean | ratio-2 门控 logit 幅度（仅 r2 压缩层） |
+| 15 | `comp_gate_logit_std` | `csa2_health/layer_{i}/comp_gate_logit_std` | `std(g)` | mean | ratio-2 门控 logit 离散度（仅 r2 压缩层） |
+| 16 | `comp_gate_entropy` | `csa2_health/layer_{i}/comp_gate_entropy` | `mean(H(softmax(g_pair)) / log 2)` | mean | 成对门控归一化熵（1=均匀平均，0=二选一硬选） |
+| 17 | `comp_gate_sat_ratio` | `csa2_health/layer_{i}/comp_gate_sat_ratio` | `Pr(max(softmax(g_pair)) > 0.95)` | **max** | 成对门控饱和率告警 |
+
+配置参数：`row_samples`（默认 `32`）、`key_chunk`（默认 `256`）、`local_window_tokens`（默认读取 `csa_window_size` / `window_size`，回退 `512`）。
+
+---
+
+## 十二、Engram Health Monitor (engram_health)
+
+> **仅 megatron 后端**。专用于 DeepSeek-V4.1 的条件记忆层（`layer.engram`，如 L2 / L28），不含 `engram` 模块的模型为彻底 no-op。
+> 按 `engram.py:_engram_gate_chunk` 精确复现 signed-sqrt 上下文门控公式，分块 FP32 计算（`max_tokens=2048`、`chunk_size=64`，峰值瞬时显存 ~10 MB），零 D2H 同步。
+
+| # | 指标 | 日志键 | 公式 | 跨卡模式 | 诊断意义 |
+|---|------|--------|------|----------|----------|
+| 1 | `gate_mean` | `engram_health/layer_{i}/gate_mean` | `mean(σ(sign(d)√\|d\|))` | mean | Engram 门控平均开度 |
+| 2 | `gate_std` | `engram_health/layer_{i}/gate_std` | `std(gate)` | mean | 门控对上下文的区分度 |
+| 3 | `gate_sat_low` | `engram_health/layer_{i}/gate_sat_low` | `Pr(gate < 0.05)` | **max** | 门控关闭饱和率（长期贴 1 = 条件记忆被旁路） |
+| 4 | `gate_sat_high` | `engram_health/layer_{i}/gate_sat_high` | `Pr(gate > 0.95)` | **max** | 门控全开饱和率 |
+| 5 | `inject_ratio` | `engram_health/layer_{i}/inject_ratio` | `‖gate · val‖₂ / ‖h‖₂` | **max** | 条件记忆对残差流的相对注入幅度（零物化四维积张量） |
+| 6 | `wkv_norm` | `engram_health/layer_{i}/wkv_norm` | `‖wkv.weight‖₂` | mean | `wkv` 投影权重范数（step 级） |
+| 7 | `q_weight_norm` | `engram_health/layer_{i}/q_weight_norm` | `‖q_weight‖₂` | mean | Query RMSNorm 权重范数（step 级） |
+| 8 | `k_weight_norm` | `engram_health/layer_{i}/k_weight_norm` | `‖k_weight‖₂` | mean | Key RMSNorm 权重范数（step 级） |
+
+配置参数：`max_tokens`（默认 `2048`）、`chunk_size`（默认 `64`）。
+
+---
+
 ## 基础设施
 
 ### TrainingLogs
@@ -1121,9 +1182,9 @@ from internal_medicine import training_logs
 | 键名模式 | 推断模式 | 输出值 |
 |----------|----------|--------|
 | 包含 `/max` 或以 `_max` 结尾 | `max` | 历史最大值 |
-| 以 `topk_channel_norm`、`channel_max_ratio`、`channel_median`、`channel_p95`、`channel_p99`、`activation_rms`、`token_norm_ratio`、`nonfinite_fraction` 结尾 | `max` | 历史最大值 |
+| 以 `topk_channel_norm`、`channel_max_ratio`、`channel_median`、`channel_p95`、`channel_p99`、`activation_rms`、`token_norm_ratio`、`nonfinite_fraction`、`idx_relu_dead_head_rate`、`idx_local_collapse_rate`、`comp_gate_sat_ratio`、`gate_sat_low`、`gate_sat_high`、`inject_ratio` 结尾 | `max` | 历史最大值 |
 | `massive_act_channel_count` 或 `channel_count_gt_*` | `max` | 历史最大值 |
-| 包含 `/min` 或以 `_min` 结尾 | `min` | 历史最小值 |
+| 包含 `/min`、以 `_min` 结尾、或以 `idx_topk_boundary_margin`、`idx_cand_hit_rate` 结尾 | `min` | 历史最小值 |
 | 其他 | `mean` | 累积均值 |
 
 ### 跨卡聚合
@@ -1133,9 +1194,9 @@ from internal_medicine import training_logs
 | 键名模式 | 聚合方式 |
 |----------|----------|
 | 包含 `/max` 或以 `_max` 结尾 | `np.max(all_ranks)` |
-| `channel_max_ratio`、`channel_median`、`channel_p95`、`channel_p99`、`topk_channel_norm`、`activation_rms`、`token_norm_ratio`、`nonfinite_fraction` | `np.max(all_ranks)` |
+| `channel_max_ratio`、`channel_median`、`channel_p95`、`channel_p99`、`topk_channel_norm`、`activation_rms`、`token_norm_ratio`、`nonfinite_fraction`、`idx_relu_dead_head_rate`、`idx_local_collapse_rate`、`comp_gate_sat_ratio`、`gate_sat_low`、`gate_sat_high`、`inject_ratio` | `np.max(all_ranks)` |
 | `massive_act_channel_count` 或 `channel_count_gt_*` | `np.max(all_ranks)` |
-| 包含 `/min` 或以 `_min` 结尾 | `np.min(all_ranks)` |
+| 包含 `/min`、以 `_min` 结尾、或以 `idx_topk_boundary_margin`、`idx_cand_hit_rate` 结尾 | `np.min(all_ranks)` |
 | 其他 | `np.mean(all_ranks)` |
 
 PaddleFleet 后端默认走**数值 all_reduce**：首次采样只 `all_gather_object` 各 rank 的 key 名
@@ -1271,6 +1332,7 @@ setup_monitors(model, monitors=[...], exclude_families=exclusions_for(debug_mode
 | **MoE** | `shared_gate_singular_entropy` | `H(σ²)` | mean | 初始约 `0.96·log k`，不应持续下滑 |
 | **MoE** | `expert_token_share_eK` | `count_K/Σcount × 100%` | mean | 每层每专家；均衡时 = 100/E，长期高企 = 热点，贴 0 = dead expert |
 | **MoE** | `expert_weight_share_eK` | `Σprobs_K/ΣΣprobs × 100%` | mean | 每层每专家；与 token 占比偏离越大 = 该专家单 token 权重越重 |
+| **MoE** | `swiglu_clamp_rate` | `Pr(x_glu≥L ∨ \|x_lin\|≥L)` | mean | Clamped SwiGLU 饱和截断比例（megatron，配置 `activation_func_clamp_value>0` 时输出） |
 | **QK** | `max` | `max(QK^T/√d)` | max | 不应暴增 |
 | **QK** | `mean` | `mean(logits)` | mean | 稳定 |
 | **QK** | `entropy_avg` | `-Σ(p log p)` avg | mean | 适中 |
@@ -1355,3 +1417,15 @@ setup_monitors(model, monitors=[...], exclude_families=exclusions_for(debug_mode
 | **Grad** | `{pos}_token_zero_ratio` | `Pr(‖g_t‖=0)` | mean | 无梯度 token 占比 (被 loss mask 掉的位置) |
 | **Grad** | `{pos}_nonfinite_fraction` | `Pr(¬isfinite(g))` | max | NaN/Inf 占比; bf16/fp16 溢出告警 (megatron-only) |
 | **Grad** | `global_{pos}_rms_depth_ratio` | `max_层/min_层 rms_global` | mean | 梯度幅度沿深度离散度; **PP stage 局部** (megatron-only) |
+| **mHC** | `{c}_h_res_ds_err` | `mean_t(max(row_err, col_err))` | mean | Sinkhorn 双随机残差（megatron） |
+| **mHC** | `{c}_h_res_stream_entropy` | `mean_t(H(h_res_row)/log n)` | mean | 残差流混合多样性，0=塌缩、1=均匀（megatron） |
+| **mHC** | `{c}_alpha_{pre,post,res}` / `{c}_bias_*` | 可学习缩放因子与偏置统计 | mean | step 级 mHC 参数漂移（megatron） |
+| **CSA2** | `idx_{q,k,w}_rms` | `‖x‖₂ / √N` | mean | CSA2 Indexer Q/K/W 投影量级（megatron） |
+| **CSA2** | `idx_relu_dead_head_rate` / `idx_relu_zero_frac` | 全负死头占比 / ReLU 零占比 | max / mean | Indexer ReLU 死头与稀疏度（megatron） |
+| **CSA2** | `idx_topk_{score_mean,boundary_margin,margin_ratio}` | top-k 均值与 `s_k − s_{k+1}` 边界 | mean / min / mean | 选择边界清晰度（Reindex 层含 candidate 掩码，megatron） |
+| **CSA2** | `idx_valid_ratio` / `idx_local_collapse_rate` | 有效索引占比 / 局部窗口占比 | mean / max | 填充率与局部坍缩告警（megatron） |
+| **CSA2** | `idx_cand_hit_rate` / `idx_cand_block_util` | 候选块命中率 / 利用率 | min / mean | Candidate blocks 召回与利用（megatron） |
+| **CSA2** | `comp_latent_rms` / `comp_gate_{logit_abs_mean,logit_std,entropy,sat_ratio}` | 压缩 latent 与 r2 门控统计 | mean (sat: max) | CSA2 Compressor 压缩与门控健康（megatron） |
+| **Engram** | `gate_{mean,std}` / `gate_sat_{low,high}` | signed-sqrt 门控分布与饱和率 | mean / max | 条件记忆门控开度与旁路告警（megatron） |
+| **Engram** | `inject_ratio` | `‖gate·val‖₂ / ‖h‖₂` | max | Engram 残差注入相对幅度（megatron） |
+| **Engram** | `{wkv,q_weight,k_weight}_norm` | 参数 L2 范数 | mean | Engram 可训练参数尺度（step 级，megatron） |

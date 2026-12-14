@@ -90,6 +90,7 @@ class OptimUpdateMonitor:
     def __init__(self, monitor_interval: int = 1, verbose: bool = False, debias_low_precision: bool = True):
         self.monitor_interval = monitor_interval
         self.step_count = 0
+        self.sampled_this_step = False
         self.verbose = verbose
         self.debias_low_precision = debias_low_precision
         self._patched: list[tuple[Any, str, Any, bool]] = []
@@ -329,6 +330,7 @@ class OptimUpdateMonitor:
         """
         if global_step is not None:
             self.step_count = global_step
+        self.sampled_this_step = self._should_monitor()
         self.step_count += 1
         dense, self._pending_dense = self._pending_dense, []
         expert, self._pending_expert = self._pending_expert, []

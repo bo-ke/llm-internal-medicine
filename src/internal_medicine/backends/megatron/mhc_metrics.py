@@ -21,6 +21,8 @@ All functions return 0-dim GPU tensors and never sync the host (no ``.item()`` /
 ``.claude/skills/monitor-hook-perf-rules``.
 """
 
+import math
+
 import torch
 
 
@@ -44,3 +46,32 @@ def gate_stats(h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     Returns two 0-dim tensors ``(mean, std)``; no host sync.
     """
     return h.mean(), h.std()
+
+
+def sinkhorn_ds_error(h_res: torch.Tensor) -> torch.Tensor:
+    """Mean per-token doubly-stochastic residual error of ``h_res`` [..., n, n].
+
+    Computes ``max(max_i |sum_j h_res_{ij} - 1|, max_j |sum_i h_res_{ij} - 1|)``
+    per token, then averages over tokens. Zero for an exact doubly-stochastic
+    matrix; rises when Sinkhorn iterations under-converge or logits saturate.
+    """
+    h = h_res.float()
+    row_err = (h.sum(dim=-1) - 1.0).abs().amax(dim=-1)
+    col_err = (h.sum(dim=-2) - 1.0).abs().amax(dim=-1)
+    return torch.maximum(row_err, col_err).mean()
+
+
+def stream_entropy_norm(h_res: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
+    """Normalized row-wise Shannon entropy of ``h_res`` [..., n, n] in ``[0, 1]``.
+
+    Measures stream mixing diversity across the ``n`` residual streams:
+      - ``0.0``: each stream collapses onto a single source stream (permutation / rank-1)
+      - ``1.0``: uniform ``1/n`` mixing across all streams.
+    """
+    n = h_res.shape[-1]
+    if n < 2:
+        return h_res.new_zeros((), dtype=torch.float32)
+    p = h_res.float().clamp(min=0.0)
+    p = p / p.sum(dim=-1, keepdim=True).clamp(min=eps)
+    ent = -(p * p.clamp(min=eps).log()).sum(dim=-1)
+    return (ent / math.log(n)).mean()

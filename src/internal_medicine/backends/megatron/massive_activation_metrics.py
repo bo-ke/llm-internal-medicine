@@ -50,24 +50,80 @@ def _threshold_key(threshold: float) -> str:
     return text.replace("-", "neg").replace(".", "p")
 
 
+_CHUNK_TARGET_ELEMS = 4 * 1024 * 1024  # ~8 MB in BF16 / 4 MB in bool
+
+
+def _token_rms(x: torch.Tensor) -> torch.Tensor:
+    """Per-token FP32 RMS without materializing an FP32 copy of ``x``."""
+    h2d = x.reshape(-1, x.shape[-1])
+    return torch.linalg.vector_norm(h2d, dim=-1, dtype=torch.float32) * (h2d.shape[-1] ** -0.5)
+
+
 def compute_per_channel_max(hidden_states: torch.Tensor) -> torch.Tensor:
-    """Per-channel maximum absolute activation for [..., H] hidden states."""
-    h = hidden_states.reshape(-1, hidden_states.shape[-1]).float()
-    return h.abs().max(dim=0).values
+    """Per-channel maximum absolute activation for [..., H] hidden states.
+
+    Chunked over the token axis in native dtype so peak transient memory stays
+    bounded (~8 MB) even on wide mHC residuals ([16384, 1, 20480]), casting
+    only the final [H] vector to FP32.
+    """
+    h = hidden_states.reshape(-1, hidden_states.shape[-1])
+    num_tokens, hidden_dim = h.shape
+    if num_tokens == 0 or hidden_dim == 0:
+        return h.new_zeros((hidden_dim,), dtype=torch.float32)
+
+    chunk_rows = max(1, min(2048, _CHUNK_TARGET_ELEMS // max(hidden_dim, 1)))
+    running = h[: min(chunk_rows, num_tokens)].abs().amax(dim=0)
+    for start in range(chunk_rows, num_tokens, chunk_rows):
+        chunk_max = h[start : start + chunk_rows].abs().amax(dim=0)
+        torch.maximum(running, chunk_max, out=running)
+    return running.float()
 
 
 def compute_activation_scale_stats(hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
     """Absolute scale statistics over the full residual stream.
 
     ``activation_rms`` is the global RMS; ``activation_rms_std`` is the std of the
-    per-token RMS (per-token scale dispersion).
+    per-token RMS (per-token scale dispersion). Exact-zero THD padding rows are
+    excluded without host sync (falling back to all rows if every row is zero).
     """
-    h = hidden_states.reshape(-1, hidden_states.shape[-1]).float()
-    token_rms = h.square().mean(dim=-1).sqrt()
+    token_rms = _token_rms(hidden_states)
+    valid = token_rms > 0
+    valid_cnt = valid.sum().to(token_rms.dtype)
+    has_valid = valid_cnt > 0
+    safe_cnt = valid_cnt.clamp(min=1.0)
+
+    valid_sq_mean = torch.where(valid, token_rms.square(), torch.zeros_like(token_rms)).sum() / safe_cnt
+    valid_mean = torch.where(valid, token_rms, torch.zeros_like(token_rms)).sum() / safe_cnt
+    diff_sq = torch.where(valid, (token_rms - valid_mean).square(), torch.zeros_like(token_rms)).sum()
+    valid_std = torch.where(
+        valid_cnt > 1.0,
+        (diff_sq / (valid_cnt - 1.0).clamp(min=1.0)).sqrt(),
+        torch.zeros_like(valid_mean),
+    )
+
+    fallback_rms = token_rms.square().mean().sqrt()
+    fallback_std = token_rms.std() if token_rms.numel() > 1 else torch.zeros_like(valid_mean)
     return {
-        "activation_rms": token_rms.square().mean().sqrt(),
-        "activation_rms_std": token_rms.std(),
+        "activation_rms": torch.where(has_valid, valid_sq_mean.sqrt(), fallback_rms),
+        "activation_rms_std": torch.where(has_valid, valid_std, fallback_std),
     }
+
+
+def _ratio_bounds(
+    numerator_rms: torch.Tensor,
+    denominator_rms: torch.Tensor,
+    eps: float = 1e-8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Max/min of ``numerator_rms / denominator_rms`` excluding exact-zero denominator rows."""
+    ratio = numerator_rms / denominator_rms.clamp(min=eps)
+    valid = denominator_rms > 0
+    has_valid = valid.any()
+    valid_max = torch.where(valid, ratio, torch.full_like(ratio, float("-inf"))).max()
+    valid_min = torch.where(valid, ratio, torch.full_like(ratio, float("inf"))).min()
+    return (
+        torch.where(has_valid, valid_max, ratio.max()),
+        torch.where(has_valid, valid_min, ratio.min()),
+    )
 
 
 def compute_spectral_norm_bounds(
@@ -78,32 +134,29 @@ def compute_spectral_norm_bounds(
     """Per-token residual gain ratio (post_layer_rms / pre_layer_rms) reduced to
     max/min bounds on the layer's spectral norm.
 
-    For each token, ``rms(y_t) / rms(x_t) == ||y_t|| / ||x_t||`` (the ``sqrt(H)``
-    cancels), the gain of the residual block on that token. Over all tokens:
-
-    - ``spectral_norm_max`` (max ratio) lower-bounds the layer's largest singular
-      value (spectral norm): every observed gain is <= sup_x ||f(x)||/||x||.
-    - ``spectral_norm_min`` (min ratio) upper-bounds the smallest singular value:
-      every observed gain is >= inf_x ||f(x)||/||x||.
-
-    Both inputs are the full-H residual ([S, B, H] or [B, S, H]); the RMS is a true
-    full-vector RMS, so no TP channel reduction is needed. The max/min compose
-    across token-partitioned ranks via ``training_logs.gather_and_aggregate``.
-
-    The ratio is scale-free, so under layer-boundary mHC (where both tensors are the
-    n residual streams concatenated) it still reads as the gain of the wrapped block
-    on the token's whole residual state -- the concatenation does not inflate it.
-
-    Returns 0-dim GPU tensors (no host sync).
+    Uses ``torch.linalg.vector_norm(..., dtype=torch.float32)`` so no FP32 copy
+    of the full hidden tensor is ever allocated, and excludes zero THD padding
+    rows where ``pre_rms == 0``.
     """
-    pre = pre_hidden.reshape(-1, pre_hidden.shape[-1]).float()
-    post = post_hidden.reshape(-1, post_hidden.shape[-1]).float()
-    pre_rms = pre.square().mean(dim=-1).sqrt()
-    post_rms = post.square().mean(dim=-1).sqrt()
-    ratio = post_rms / pre_rms.clamp(min=eps)
+    pre_rms = _token_rms(pre_hidden)
+    post_rms = _token_rms(post_hidden)
+    max_ratio, min_ratio = _ratio_bounds(post_rms, pre_rms, eps=eps)
     return {
-        "spectral_norm_max": ratio.max(),
-        "spectral_norm_min": ratio.min(),
+        "spectral_norm_max": max_ratio,
+        "spectral_norm_min": min_ratio,
+    }
+
+
+def compute_grad_gain_bounds_from_rms(
+    in_rms: torch.Tensor,
+    out_rms: torch.Tensor,
+    eps: float = 1e-8,
+) -> dict[str, torch.Tensor]:
+    """Compute Lipschitz bounds directly from pre-reduced per-token FP32 RMS vectors."""
+    max_ratio, min_ratio = _ratio_bounds(in_rms, out_rms, eps=eps)
+    return {
+        "lipschitz_max": max_ratio,
+        "lipschitz_min": min_ratio,
     }
 
 
@@ -115,44 +168,10 @@ def compute_grad_gain_bounds(
     """Per-token backward gradient-gain ratio (‖∂L/∂x‖ / ‖∂L/∂y‖) reduced to
     max/min bounds on the layer's Jacobian singular values (its Lipschitz constant).
 
-    ``grad_in`` is the gradient of the loss w.r.t. the layer INPUT hidden states
-    (∂L/∂x); ``grad_out`` is the gradient w.r.t. the layer OUTPUT hidden states
-    (∂L/∂y). Backprop through the layer map ``f: x -> y`` gives ``∂L/∂x = Jᵀ·∂L/∂y``
-    with ``J = ∂y/∂x``, so per token
-
-        ``rms(grad_in_t) / rms(grad_out_t) == ‖∂L/∂x_t‖ / ‖∂L/∂y_t‖ == ‖Jᵀ dy_t‖ / ‖dy_t‖``
-
-    (the ``sqrt(H)`` cancels), the gain of ``Jᵀ`` on the observed gradient. Over all
-    tokens, and since ``J`` and ``Jᵀ`` share singular values:
-
-    - ``lipschitz_max`` (max ratio) lower-bounds ``σ_max(J)`` — the layer's spectral
-      norm, i.e. its Lipschitz constant: every observed gain is <= sup_v ‖Jᵀv‖/‖v‖.
-    - ``lipschitz_min`` (min ratio) upper-bounds ``σ_min(J)``: every observed gain is
-      >= inf_v ‖Jᵀv‖/‖v‖.
-
-    It also reads directly as the layer's gradient amplification in backprop:
-    ``lipschitz_max > 1`` => gradients grow passing backward through the layer
-    (explosion risk); ``<< 1`` => they shrink (vanishing risk).
-
-    Both inputs are the full-H hidden-state gradient ([S, B, H] or [B, S, H]); the RMS
-    is a true full-vector RMS, so no TP channel reduction is needed. The max/min compose
-    across token-partitioned ranks via ``training_logs.gather_and_aggregate``.
-
-    The per-token decomposition ignores the sequence coupling introduced by attention
-    (the true Jacobian mixes tokens); it is the same simplification the forward
-    ``compute_spectral_norm_bounds`` metric makes.
-
-    Returns 0-dim GPU tensors (no host sync).
+    Uses zero-copy ``vector_norm`` reduction to avoid materializing FP32 copies
+    of ``grad_in`` / ``grad_out`` during backward.
     """
-    gin = grad_in.reshape(-1, grad_in.shape[-1]).float()
-    gout = grad_out.reshape(-1, grad_out.shape[-1]).float()
-    in_rms = gin.square().mean(dim=-1).sqrt()
-    out_rms = gout.square().mean(dim=-1).sqrt()
-    ratio = in_rms / out_rms.clamp(min=eps)
-    return {
-        "lipschitz_max": ratio.max(),
-        "lipschitz_min": ratio.min(),
-    }
+    return compute_grad_gain_bounds_from_rms(_token_rms(grad_in), _token_rms(grad_out), eps=eps)
 
 
 @torch.no_grad()
@@ -423,20 +442,35 @@ def compute_post_norm_sparsity(
 ) -> torch.Tensor:
     """Fraction of near-zero entries in post-RMSNorm hidden states.
 
-    After normalization, spike tokens become sparse vectors where non-spike
-    channels are suppressed to near-zero (Equation 24, Sun et al. 2026).
-    High sparsity indicates the model is creating "implicit parameters" via
-    the normalization-spike interaction.
-
-    Args:
-        normalized_states: [S, B, H] or [B, S, H] hidden states AFTER RMSNorm.
-        epsilon: threshold below which a value is considered "near-zero".
-
-    Returns:
-        Scalar tensor: fraction of entries with |x| < epsilon.
+    Chunked over tokens in native dtype (~8 MB peak transient memory) and
+    excludes exact-zero THD padding rows (falling back to all rows if every row
+    is zero).
     """
-    h = normalized_states.reshape(-1).float()
-    return (h.abs() < epsilon).float().mean()
+    h = normalized_states.reshape(-1, normalized_states.shape[-1])
+    num_tokens, hidden_dim = h.shape
+    if num_tokens == 0 or hidden_dim == 0:
+        return h.new_zeros((), dtype=torch.float32)
+
+    chunk_rows = max(1, min(2048, _CHUNK_TARGET_ELEMS // max(hidden_dim, 1)))
+    valid_below = h.new_zeros((), dtype=torch.int64)
+    valid_rows = h.new_zeros((), dtype=torch.int64)
+    all_below = h.new_zeros((), dtype=torch.int64)
+    for start in range(0, num_tokens, chunk_rows):
+        chunk = h[start : start + chunk_rows]
+        abs_chunk = chunk.abs()
+        below_mask = abs_chunk < epsilon
+        all_below = all_below + below_mask.sum(dtype=torch.int64)
+        row_valid = abs_chunk.amax(dim=-1) > 0
+        valid_rows = valid_rows + row_valid.sum(dtype=torch.int64)
+        valid_below = valid_below + (below_mask & row_valid.unsqueeze(-1)).sum(dtype=torch.int64)
+
+    valid_elems = (valid_rows * hidden_dim).to(torch.float32)
+    all_elems = float(num_tokens * hidden_dim)
+    return torch.where(
+        valid_rows > 0,
+        valid_below.to(torch.float32) / valid_elems.clamp(min=1.0),
+        all_below.to(torch.float32) / max(all_elems, 1.0),
+    )
 
 
 def compute_post_norm_cosine_stability(
@@ -445,33 +479,29 @@ def compute_post_norm_cosine_stability(
 ) -> torch.Tensor:
     """Cosine similarity among token representations after normalization.
 
-    Near-constant post-norm representations (cosine → 1.0) indicate that
-    normalization has collapsed diverse spike tokens into identical vectors
-    (Figure 5, Sun et al. 2026). This is a precondition for attention sinks.
-
-    Args:
-        normalized_states: [S, B, H] post-RMSNorm hidden states.
-        num_sample_pairs: number of random pairs to sample for efficiency.
-
-    Returns:
-        Scalar tensor: mean pairwise cosine similarity (sampled).
+    Samples pairs BEFORE casting to FP32 so no full-tensor FP32 copy is
+    allocated (~5 MB instead of ~320 MB at 16k tokens).
     """
-    # Flatten to [num_tokens, hidden_dim]
-    h = normalized_states.reshape(-1, normalized_states.shape[-1]).float()
+    # Flatten to [num_tokens, hidden_dim] without casting to FP32
+    h = normalized_states.reshape(-1, normalized_states.shape[-1])
     num_tokens = h.shape[0]
 
     if num_tokens < 2:
-        return torch.tensor(1.0, device=h.device)
+        return torch.tensor(1.0, device=h.device, dtype=torch.float32)
 
-    # Sample random pairs
+    # Sample random pairs first, then cast only the sampled rows to FP32.
     n_pairs = min(num_sample_pairs, num_tokens * (num_tokens - 1) // 2)
     idx_a = torch.randint(0, num_tokens, (n_pairs,), device=h.device)
     idx_b = torch.randint(0, num_tokens - 1, (n_pairs,), device=h.device)
     # Avoid same index
     idx_b = idx_b + (idx_b >= idx_a).long()
 
-    vec_a = h[idx_a]
-    vec_b = h[idx_b]
+    vec_a = h[idx_a].float()
+    vec_b = h[idx_b].float()
 
     cosine = torch.nn.functional.cosine_similarity(vec_a, vec_b, dim=-1)
-    return cosine.mean()
+    # Exclude exact-zero THD padding pairs if any exist without host sync.
+    valid = (vec_a.abs().amax(dim=-1) > 0) & (vec_b.abs().amax(dim=-1) > 0)
+    valid_cnt = valid.sum().to(cosine.dtype)
+    valid_sum = torch.where(valid, cosine, torch.zeros_like(cosine)).sum()
+    return torch.where(valid_cnt > 0, valid_sum / valid_cnt.clamp(min=1.0), cosine.mean())

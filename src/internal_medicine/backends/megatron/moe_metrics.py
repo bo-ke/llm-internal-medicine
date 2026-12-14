@@ -27,9 +27,15 @@ def compute_router_entropy(router_probs: torch.Tensor) -> torch.Tensor:
     Returns:
         entropy_mean: 本地 batch 的平均熵 (Scalar Tensor)
     """
-    probs = router_probs.float().clamp(min=1e-10)
-    entropy = -(probs * probs.log()).sum(dim=-1)  # [tokens]
-    return entropy.mean()
+    probs = router_probs.float()
+    # Filter THD padding rows (all-zero rows cleared by aux-loss preprocessing)
+    # without D2H sync; falls back to all rows if every row is zero.
+    row_valid = probs.amax(dim=-1) > 0
+    clamped = probs.clamp(min=1e-10)
+    entropy = -(clamped * clamped.log()).sum(dim=-1)  # [tokens]
+    valid_cnt = row_valid.sum().to(entropy.dtype)
+    valid_sum = torch.where(row_valid, entropy, torch.zeros_like(entropy)).sum()
+    return torch.where(valid_cnt > 0, valid_sum / valid_cnt.clamp(min=1.0), entropy.mean())
 
 
 def compute_topk_score_sum(scores: torch.Tensor, topk: int) -> dict[str, torch.Tensor]:
@@ -37,18 +43,30 @@ def compute_topk_score_sum(scores: torch.Tensor, topk: int) -> dict[str, torch.T
     计算 Router TopK Score Sum.
 
     Args:
-        scores: Router scores [tokens, num_experts]，softmax/sigmoid 后的分数
+        scores: Router scores [tokens, num_experts] or compact [tokens, topk]
         topk: TopK 值
 
     Returns:
         Dict with score_sum statistics
     """
-    topk_scores, _ = scores.float().topk(topk, dim=-1)  # [tokens, topk]
-    score_sum = topk_scores.sum(dim=-1)  # [tokens]
+    scores_f = scores.float()
+    if scores_f.shape[-1] <= topk:
+        score_sum = scores_f.sum(dim=-1)  # [tokens]
+    else:
+        topk_scores, _ = scores_f.topk(topk, dim=-1)  # [tokens, topk]
+        score_sum = topk_scores.sum(dim=-1)  # [tokens]
+
+    # Exclude zeroed THD padding rows so score_sum_min is not pinned to 0.
+    row_valid = score_sum > 0
+    valid_cnt = row_valid.sum().to(score_sum.dtype)
+    has_valid = valid_cnt > 0
+    valid_sum = torch.where(row_valid, score_sum, torch.zeros_like(score_sum)).sum()
+    valid_min = torch.where(row_valid, score_sum, torch.full_like(score_sum, float("inf"))).min()
+    valid_max = torch.where(row_valid, score_sum, torch.full_like(score_sum, float("-inf"))).max()
     return {
-        "score_sum_mean": score_sum.mean(),
-        "score_sum_min": score_sum.min(),
-        "score_sum_max": score_sum.max(),
+        "score_sum_mean": torch.where(has_valid, valid_sum / valid_cnt.clamp(min=1.0), score_sum.mean()),
+        "score_sum_min": torch.where(has_valid, valid_min, score_sum.min()),
+        "score_sum_max": torch.where(has_valid, valid_max, score_sum.max()),
     }
 
 
@@ -179,12 +197,28 @@ def compute_load_balance_ratios(tokens_per_expert: torch.Tensor) -> dict[str, to
     }
 
 
-def compute_expert_norms(expert_weights: list[torch.Tensor]) -> dict[str, torch.Tensor]:
+def _l2_norm_of_tensors(tensors: tuple[torch.Tensor, ...] | list[torch.Tensor]) -> torch.Tensor:
+    """Exact FP32 L2 norm across one or more tensors without torch.cat or FP32 copies."""
+    if len(tensors) == 1:
+        return torch.linalg.vector_norm(tensors[0], dtype=torch.float32)
+    sq_sum = torch.linalg.vector_norm(tensors[0], dtype=torch.float32).square()
+    for t in tensors[1:]:
+        sq_sum = sq_sum + torch.linalg.vector_norm(t, dtype=torch.float32).square()
+    return torch.sqrt(sq_sum)
+
+
+def compute_expert_norms(
+    expert_weights: list[torch.Tensor | tuple[torch.Tensor, ...] | list[torch.Tensor]],
+) -> dict[str, torch.Tensor]:
     """
     计算 Expert Norms (专家权重L2范数).
 
+    Accepts either a single tensor per expert or a tuple/list of tensors per
+    expert (e.g. ``(w1, w2)``) so callers never need to ``torch.cat`` or cast
+    multi-GB expert weights to FP32.
+
     Args:
-        expert_weights: 每个本地专家的权重张量列表
+        expert_weights: 每个本地专家的权重张量或权重张量元组列表
 
     Returns:
         Dict with norm statistics (本地专家)
@@ -197,7 +231,24 @@ def compute_expert_norms(expert_weights: list[torch.Tensor]) -> dict[str, torch.
             "expert_norm_max": torch.tensor(0.0),
         }
 
-    norms = torch.stack([w.float().norm() for w in expert_weights])
+    norm_list = []
+    for entry in expert_weights:
+        if isinstance(entry, (tuple, list)):
+            tensors = [t for t in entry if t is not None and t.numel() > 0]
+            if tensors:
+                norm_list.append(_l2_norm_of_tensors(tensors))
+        elif entry is not None and entry.numel() > 0:
+            norm_list.append(torch.linalg.vector_norm(entry, dtype=torch.float32))
+
+    if not norm_list:
+        return {
+            "expert_norm_mean": torch.tensor(0.0),
+            "expert_norm_std": torch.tensor(0.0),
+            "expert_norm_min": torch.tensor(0.0),
+            "expert_norm_max": torch.tensor(0.0),
+        }
+
+    norms = torch.stack(norm_list)
     return {
         "expert_norm_mean": norms.mean(),
         "expert_norm_std": norms.std() if norms.numel() > 1 else torch.tensor(0.0, device=norms.device),
@@ -208,7 +259,7 @@ def compute_expert_norms(expert_weights: list[torch.Tensor]) -> dict[str, torch.
 
 def compute_shared_expert_norm(shared_expert_weights: list[torch.Tensor]) -> torch.Tensor:
     """
-    计算 SharedExpert 的 L2 Norm.
+    计算 SharedExpert 的 L2 Norm（零拷贝，不做 torch.cat 或整张 FP32 拷贝）.
 
     Args:
         shared_expert_weights: Shared Expert 的权重张量列表
@@ -216,11 +267,46 @@ def compute_shared_expert_norm(shared_expert_weights: list[torch.Tensor]) -> tor
     Returns:
         shared_norm: L2 Norm
     """
-    if not shared_expert_weights:
+    tensors = [w for w in shared_expert_weights if w is not None and w.numel() > 0]
+    if not tensors:
         return torch.tensor(0.0)
+    return _l2_norm_of_tensors(tensors)
 
-    all_params = torch.cat([w.flatten() for w in shared_expert_weights])
-    return all_params.float().norm()
+
+def compute_swiglu_clamp_rate(
+    fc1_output: torch.Tensor,
+    clamp_value: float,
+    glu_interleave_size: int | None = None,
+    chunk_rows: int = 4096,
+) -> torch.Tensor:
+    """Fraction of pre-SwiGLU elements hitting the ``clamp_value`` saturation limit.
+
+    Matches Megatron's clamped SwiGLU semantics:
+      - gate half ``x_glu`` is upper-clamped at ``+clamp_value`` (``x_glu >= limit``)
+      - linear half ``x_linear`` is symmetrically clamped at ``[-limit, +limit]``
+        (``|x_linear| >= limit``)
+
+    Processed in row chunks in native dtype (no FP32 cast) so transient memory
+    stays a few MB even for large local token counts.
+    """
+    if fc1_output.numel() == 0 or fc1_output.shape[-1] < 2:
+        return fc1_output.new_zeros((), dtype=torch.float32)
+
+    flat = fc1_output.reshape(-1, fc1_output.shape[-1])
+    num_rows, width = flat.shape
+    clamped = flat.new_zeros((), dtype=torch.int64)
+    limit = float(clamp_value)
+    for start in range(0, num_rows, chunk_rows):
+        chunk = flat[start : start + chunk_rows]
+        if glu_interleave_size is not None and glu_interleave_size > 0 and width % (2 * glu_interleave_size) == 0:
+            paired = chunk.view(chunk.shape[0], width // (2 * glu_interleave_size), 2, glu_interleave_size)
+            x_glu = paired[:, :, 0, :]
+            x_lin = paired[:, :, 1, :]
+        else:
+            x_glu, x_lin = chunk.chunk(2, dim=-1)
+        clamped = clamped + (x_glu >= limit).sum(dtype=torch.int64)
+        clamped = clamped + (x_lin.abs() >= limit).sum(dtype=torch.int64)
+    return clamped.to(torch.float32) / float(flat.numel())
 
 
 def compute_shared_routed_ratio(

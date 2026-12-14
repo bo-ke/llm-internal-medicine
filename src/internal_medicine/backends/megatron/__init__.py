@@ -4,6 +4,8 @@ import logging
 
 from ...core.metric_families import parse_exclusions, validate_exclusions
 from .base import TorchProbe
+from .csa2_monitor import CSA2HealthMonitor, setup_csa2_monitor
+from .engram_monitor import EngramHealthMonitor, setup_engram_monitor
 from .gather import install_gather_fn
 from .grad_monitor import GradHealthMonitor, setup_grad_monitor
 from .massive_activation_monitor import MassiveActivationMonitor, setup_massive_activation_monitor
@@ -22,6 +24,8 @@ _MONITOR_MAP = {
     "massive_act": setup_massive_activation_monitor,
     "mhc_health": setup_mhc_monitor,
     "grad_health": setup_grad_monitor,
+    "csa2_health": setup_csa2_monitor,
+    "engram_health": setup_engram_monitor,
 }
 
 _ALWAYS_ON_MONITORS = {"optim": setup_optim_update_monitor}
@@ -85,6 +89,10 @@ __all__ = [
     "setup_mhc_monitor",
     "GradHealthMonitor",
     "setup_grad_monitor",
+    "CSA2HealthMonitor",
+    "setup_csa2_monitor",
+    "EngramHealthMonitor",
+    "setup_engram_monitor",
     "OptimUpdateMonitor",
     "setup_optim_update_monitor",
 ]
